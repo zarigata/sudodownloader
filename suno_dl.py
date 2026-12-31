@@ -39,6 +39,8 @@ import time
 import unicodedata
 import warnings
 from pathlib import Path
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError # Library for embedding cover art into audio files
+from mutagen.mp4 import MP4, MP4Cover # Library for embedding cover art into audio files
 
 warnings.filterwarnings("ignore", message=".*urllib3 v2 only supports OpenSSL.*")
 
@@ -120,6 +122,76 @@ class PlaylistNotFoundError(Exception):
 # --------------------------------------------------------------------------- #
 #  Helpers — "whatever you do, work at it with all your heart" (Col 3:23) ✝
 # --------------------------------------------------------------------------- #
+#add action to download cover image from URL and merge with song
+def add_cover(song_path, image_path,console: Console):
+    """Stick cover art onto an MP3 or M4A from a local file or URL."""
+    if not image_path:
+        return False
+
+    image_str = str(image_path).strip()
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    if image_str.startswith(("http://", "https://")):
+        try:
+            resp = requests.get(image_str, headers=headers, timeout=20)
+            resp.raise_for_status()
+            data = resp.content
+        except requests.RequestException as exc:
+            console.print(f"[cover] download failed: {exc}")
+            return False
+    else:
+        local_path = Path(image_str)
+        if not local_path.is_file():
+            return False
+        data = local_path.read_bytes()
+
+    if not data:
+        console.print("[cover] empty image response")
+        return False
+
+    if data.startswith(b"\x89PNG"):
+        mime = "image/png"
+        mp4_format = MP4Cover.FORMAT_PNG
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+        mp4_format = MP4Cover.FORMAT_JPEG
+    else:
+        mime = "image/jpeg"
+        mp4_format = MP4Cover.FORMAT_JPEG
+
+    song_file = Path(song_path)
+    ext = song_file.suffix.lower()
+
+    if ext == ".mp3":
+        try:
+            tags = ID3(song_file)
+        except ID3NoHeaderError:
+            tags = ID3()
+
+        # Wipe old APIC frames first so re-running doesn't stack covers
+        tags.delall("APIC")
+        tags.add(
+            APIC(
+                encoding=3,
+                mime=mime,
+                type=3,
+                desc="Cover",
+                data=data,
+            )
+        )
+        # ID3v2.3 plays nicest with Windows Explorer and older car/phone players
+        tags.save(song_file, v2_version=3)
+        return True
+
+    if ext in {".m4a", ".mp4"}:
+        audio = MP4(song_file)
+        audio["covr"] = [MP4Cover(data, imageformat=mp4_format)]
+        audio.save()
+        return True
+
+    console.print(f"[cover] unsupported extension: {ext}")
+    return False
+
 
 def extract_playlist_id(text: str) -> str:
     """Pull the playlist id out of anything the user managed to paste."""
@@ -410,12 +482,14 @@ def summary_table(results: list, playlist_name: str) -> Table:
     table.add_column("#", justify="right", style="dim")
     table.add_column("Track", overflow="ellipsis", max_width=46)
     table.add_column("Status")
+    table.add_column("Cover")
     table.add_column("Size", justify="right")
+
     for row in results:
-        num, title, status, size = row
+        num, title, status,cover, size = row
         style = {"downloaded": "green", "converted": "green", "decrypted": "green",
                  "skipped": "dim", "failed": "red", "unavailable": "yellow"}.get(status, "")
-        table.add_row(str(num), Text(title), Text(status, style=style), size)
+        table.add_row(str(num), Text(title), Text(status, style=style),str(cover), size)
     return table
 
 
@@ -485,10 +559,12 @@ def process_playlist(pid: str, args, console: Console) -> int:
         for i, clip in enumerate(clips, 1):
             title = (clip.get("title") or clip.get("id") or "untitled").strip()
             url, ext = pick_media(clip)
+            # Added extraction of the song's cover image URL
+            image_url = clip.get("image_large_url") or clip.get("image_url") 
             num = str(i).zfill(width)
             if not url:
                 progress.advance(overall)
-                results.append((num, title, "unavailable", "—"))
+                results.append((num, title, "unavailable","—", "—"))
                 console.print(f"  [yellow]⚠ {num} — {title}: no audio file "
                               "available (skipped)[/]")
                 continue
@@ -499,7 +575,7 @@ def process_playlist(pid: str, args, console: Console) -> int:
             if want_mp3 and mp3_dest.exists() and not args.overwrite:
                 progress.advance(overall)
                 size = human_size(mp3_dest.stat().st_size)
-                results.append((num, title, "skipped", size))
+                results.append((num, title, "skipped","—", size))
                 continue
             if dest.exists() and not args.overwrite:
                 if is_playable_audio(dest):
@@ -507,7 +583,7 @@ def process_playlist(pid: str, args, console: Console) -> int:
                     dest, converted = convert_if_wanted(dest, want_mp3, title, console)
                     progress.advance(overall)
                     size = human_size(dest.stat().st_size)
-                    results.append((num, title, "converted" if converted else "skipped", size))
+                    results.append((num, title, "converted" if converted else "skipped","—", size))
                     continue
                 # file exists but is still encrypted (e.g. interrupted run of
                 # an older version) — decrypt it in place, no re-download
@@ -521,14 +597,14 @@ def process_playlist(pid: str, args, console: Console) -> int:
                         raise RuntimeError("decrypted file still invalid")
                     dest, converted = convert_if_wanted(dest, want_mp3, title, console)
                     size = human_size(dest.stat().st_size)
-                    results.append((num, title, "converted" if converted else "decrypted", size))
+                    results.append((num, title, "converted" if converted else "decrypted","—", size))
                 except (BlockedError, RuntimeError, ValueError) as e:
                     if isinstance(e, BlockedError):
                         progress.remove_task(fix_task)
                         blocked = True
                         break
                     failed += 1
-                    results.append((num, title, "failed", "—"))
+                    results.append((num, title, "failed","—", "—"))
                     console.print(f"\n[red]✗ {num} — {title}: {e}[/]")
                 finally:
                     try:
@@ -552,18 +628,21 @@ def process_playlist(pid: str, args, console: Console) -> int:
                 rights = fetch_rights(make_session(args.proxy), clip.get("id"))
                 blob = dest.read_bytes()
                 dest.write_bytes(decrypt_bytes(blob, clip.get("id"), rights))
+                # Added action to embed the cover image into the song
+                cover = add_cover(dest, image_url,console)
+
                 if not is_playable_audio(dest):
                     raise RuntimeError("decrypted file has no audio header")
                 dest, converted = convert_if_wanted(dest, want_mp3, title, console)
                 size = human_size(dest.stat().st_size)
-                results.append((num, title, "converted" if converted else "downloaded", size))
+                results.append((num, title, "converted" if converted else "downloaded",cover, size))
             except BlockedError:
                 progress.remove_task(file_task)
                 blocked = True
                 break
             except RuntimeError as e:
                 failed += 1
-                results.append((num, title, "failed", "—"))
+                results.append((num, title, "failed","—", "—"))
                 console.print(f"\n[red]✗ {num} — {title}: {e}[/]")
             finally:
                 try:

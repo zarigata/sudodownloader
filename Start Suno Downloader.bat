@@ -29,13 +29,14 @@ if not defined PY (
     exit /b 1
 )
 
-rem First run: quietly install the two needed packages
-%PY% -c "import requests, rich, cryptography" >nul 2>nul
+rem First run: quietly install the needed packages
+%PY% -c "import requests, rich, cryptography, mutagen" >nul 2>nul
 if errorlevel 1 (
     echo.
     echo  First run - setting things up one time only...
     echo.
     %PY% -m pip install --user --quiet -r requirements.txt
+    %PY% -m pip install --user --quiet mutagen
 )
 
 %PY% suno_dl.py %*
