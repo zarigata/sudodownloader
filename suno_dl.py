@@ -123,7 +123,7 @@ class PlaylistNotFoundError(Exception):
 #  Helpers — "whatever you do, work at it with all your heart" (Col 3:23) ✝
 # --------------------------------------------------------------------------- #
 #add action to download cover image from URL and merge with song
-def add_cover(song_path, image_path,console: Console):
+def add_cover(song_path, image_path, console: Console, session: requests.Session | None = None):
     """Stick cover art onto an MP3 or M4A from a local file or URL."""
     if not image_path:
         return False
@@ -132,8 +132,15 @@ def add_cover(song_path, image_path,console: Console):
     headers = {"User-Agent": "Mozilla/5.0"}
 
     if image_str.startswith(("http://", "https://")):
+        proxies = session.proxies if session is not None else None
         try:
-            resp = requests.get(image_str, headers=headers, timeout=20)
+            # Use the session's proxy map without leaking API headers to the CDN
+            resp = requests.get(
+                image_str,
+                headers=headers,
+                proxies=proxies,
+                timeout=20,
+            )
             resp.raise_for_status()
             data = resp.content
         except requests.RequestException as exc:
@@ -621,16 +628,17 @@ def process_playlist(pid: str, args, console: Console) -> int:
                 desc = desc[:49] + "…"
             file_task = progress.add_task(desc, total=None)
             try:
-                download_file(make_session(args.proxy), url, dest,
+                #
+                session = make_session(args.proxy)
+                download_file(session, url, dest,
                               f"https://suno.com/playlist/{pid}",
                               progress, file_task)
                 # the file arrives encrypted — get the keys and decrypt it
-                rights = fetch_rights(make_session(args.proxy), clip.get("id"))
+                rights = fetch_rights(session, clip.get("id"))
                 blob = dest.read_bytes()
                 dest.write_bytes(decrypt_bytes(blob, clip.get("id"), rights))
                 # Added action to embed the cover image into the song
-                cover = add_cover(dest, image_url,console)
-
+                cover = add_cover(dest, image_url,console,session=session)
                 if not is_playable_audio(dest):
                     raise RuntimeError("decrypted file has no audio header")
                 dest, converted = convert_if_wanted(dest, want_mp3, title, console)
